@@ -94,6 +94,27 @@ The media use fictional values. The public copies crop out participant names and
 
 ## Alternatives and related work
 
+### Extend the global `hidden` attribute
+
+Crissov suggested adding a keyword to the existing `hidden` attribute. A possible keyword is `hidden="in-capture"`. An illustrative `capture-placeholder` attribute on the marked element would point to the ID of an ordinary element containing the replacement. [Crissov’s comment on WICG issue #326](https://github.com/WICG/proposals/issues/326#issuecomment-7619870963)
+
+```html
+<span hidden="in-capture" capture-placeholder="pay-placeholder">$6,420.00</span>
+<span id="pay-placeholder">Amount withheld</span>
+```
+
+| View | Proposed output |
+| --- | --- |
+| Local view with capture redaction available | `$6,420.00` in the field, with the placeholder suppressed |
+| Supported capture | `Amount withheld` in the same field |
+| Local view without capture redaction available | `Amount withheld` |
+
+In browsers that do not recognize `in-capture`, the HTML Standard's invalid-value default puts the first `span` in the Hidden state. The second `span` remains visible through ordinary HTML rendering. Author CSS can override the default styling of `hidden`, so this fallback assumes the page preserves that behavior. The original remains accessible through the document source and DOM. [HTML Standard](https://html.spec.whatwg.org/multipage/interaction.html#the-hidden-attribute)
+
+This example is a design sketch. The keyword and the reference attribute are proposed syntax. Open questions include how to handle a missing placeholder reference and how to expose just the appropriate value to assistive technology in each view.
+
+### Other approaches
+
 A separate redacted page works with existing browsers and requires the presenter to select and manage that view. The [Web App Manifest screenshot-prevention proposal](https://github.com/w3c/manifest/issues/1154) explored disabling capture by PWA route. The [TPAC capture-prevention breakout](https://www.w3.org/2024/Talks/TPAC/breakouts/capture-prevention.pdf) discussed element-level hints and user control. SecureView brings a prototype of author-supplied per-field replacements to that discussion.
 
 ## Privacy and security considerations
@@ -105,6 +126,6 @@ A separate redacted page works with existing browsers and requires the presenter
 
 ## Let's discuss
 
-1. Is a dedicated HTML element the right way to pair a value with replacement text, or should this extend an existing element?
+1. Should authors pair a value with its replacement using a dedicated HTML element or a new `hidden` keyword with a placeholder reference?
 2. Which capture paths can browsers implement interoperably, and what fallback should they use on platforms that cannot produce two renderings?
 3. How should the browser preview the redacted result and let the user control whether redaction applies?
