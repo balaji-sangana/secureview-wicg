@@ -1,0 +1,686 @@
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index e46478508f..134b081e2c 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -3205,6 +3205,8 @@ static_library("ui") {
+       "views/frame/minimize_button_metrics_win.cc",
+       "views/frame/minimize_button_metrics_win.h",
+       "views/frame/native_browser_frame_factory_aura.cc",
++      "views/frame/secureview_capture_win.cc",
++      "views/frame/secureview_capture_win.h",
+       "views/frame/system_menu_insertion_delegate_win.cc",
+       "views/frame/system_menu_insertion_delegate_win.h",
+       "views/frame/windows_caption_button.cc",
+diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
+index cfba1498bb..7ab12d6c3d 100644
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -342,13 +342,19 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN)
++#include <windows.h>
++
++#include "base/logging.h"
+ #include "chrome/browser/taskbar/taskbar_decorator_win.h"
++#include "chrome/browser/ui/views/frame/secureview_capture_win.h"
+ #include "chrome/browser/win/jumplist.h"
+ #include "chrome/browser/win/jumplist_factory.h"
++#include "content/public/browser/weak_document_ptr.h"
+ #include "ui/gfx/color_palette.h"
+ #include "ui/gfx/win/hwnd_util.h"
+ #include "ui/native_theme/native_theme_win.h"
+ #include "ui/views/win/scoped_fullscreen_visibility.h"
++#include "url/gurl.h"
+ 
+ // To avoid conflicts with the macro from the Windows SDK...
+ #undef LoadAccelerators
+@@ -1798,6 +1804,14 @@ void BrowserView::OnActiveTabChanged(content::WebContents* old_contents,
+   }
+ 
+   WebContentsObserver::Observe(new_contents);
++#if BUILDFLAG(IS_WIN)
++  if (GetSecureViewCaptureMode() == SecureViewCaptureMode::kRedact) {
++    SetSecureViewRedactionTab(GetNativeWindow(), nullptr);
++  }
++  if (new_contents->IsDocumentOnLoadCompletedInPrimaryMainFrame()) {
++    DocumentOnLoadCompletedInPrimaryMainFrame();
++  }
++#endif
+ 
+   // TODO(laurila, crbug.com/1493617): Support multi-tab apps.
+   // window.setResizable API should never be called from multi-tab browser.
+@@ -3061,6 +3075,57 @@ void BrowserView::DidFirstVisuallyNonEmptyPaint() {
+   NotifyWidgetSizeConstraintsChanged();
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++void BrowserView::DocumentOnLoadCompletedInPrimaryMainFrame() {
++  if (secure_view_window_protected_ ||
++      GetSecureViewCaptureMode() == SecureViewCaptureMode::kOff) {
++    return;
++  }
++
++  content::WebContents* contents = web_contents();
++  if (!contents ||
++      contents != browser_->tab_strip_model()->GetActiveWebContents()) {
++    return;
++  }
++  content::RenderFrameHost* frame = contents->GetPrimaryMainFrame();
++  const GURL& url = frame->GetLastCommittedURL();
++  if (!url.SchemeIsHTTPOrHTTPS() || url.host() != "127.0.0.1") {
++    return;
++  }
++
++  frame->HasSecureViewElement(base::BindOnce(
++      &BrowserView::OnSecureViewElementChecked, weak_ptr_factory_.GetWeakPtr(),
++      frame->GetWeakDocumentPtr()));
++}
++
++void BrowserView::OnSecureViewElementChecked(content::WeakDocumentPtr document,
++                                             bool present) {
++  content::WebContents* contents = web_contents();
++  if (!present || secure_view_window_protected_ || !contents ||
++      contents != browser_->tab_strip_model()->GetActiveWebContents() ||
++      document.AsRenderFrameHostIfValid() != contents->GetPrimaryMainFrame()) {
++    return;
++  }
++
++  const SecureViewCaptureMode mode = GetSecureViewCaptureMode();
++  if (mode == SecureViewCaptureMode::kRedact) {
++    SetSecureViewRedactionTab(GetNativeWindow(), contents);
++    return;
++  }
++  if (!SetSecureViewWindowCaptureMode(GetNativeWindow(), mode)) {
++    LOG(ERROR) << "SecureView could not protect the browser window";
++    return;
++  }
++
++  // Keep whole-window protection until close, including across tab switches.
++  secure_view_window_protected_ = true;
++  GetWidget()->SetAllowScreenshots(false);
++  LOG(INFO) << "SecureView enabled "
++            << (mode == SecureViewCaptureMode::kBlack ? "blackout" : "exclusion")
++            << " for the browser window";
++}
++#endif  // BUILDFLAG(IS_WIN)
++
+ void BrowserView::TitleWasSet(content::NavigationEntry* entry) {
+   UpdateAccessibleNameForRootView();
+ }
+@@ -6236,6 +6301,7 @@ bool BrowserView::IsBrowserAWebApp() const {
+ #if BUILDFLAG(ENTERPRISE_SCREENSHOT_PROTECTION)
+ void BrowserView::ApplyScreenshotSettings(bool allow) {
+ #if BUILDFLAG(IS_WIN)
++  allow = allow && !secure_view_window_protected_;
+   DCHECK_NE(GetWidget()->GetNativeWindow()->GetHost()->GetAcceleratedWidget(),
+             gfx::kNullAcceleratedWidget);
+ #endif  // BUILDFLAG(IS_WIN)
+diff --git a/chrome/browser/ui/views/frame/browser_view.h b/chrome/browser/ui/views/frame/browser_view.h
+index 7d97f05aee..1b23480532 100644
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -69,6 +69,10 @@
+ // NOTE: For more information about the objects and files in this directory,
+ // view: http://dev.chromium.org/developers/design-documents/browser-window
+ 
++namespace content {
++class WeakDocumentPtr;
++}  // namespace content
++
+ class AccessibilityFocusHighlight;
+ class BookmarkBarController;
+ class BookmarkBarView;
+@@ -728,6 +732,9 @@ class BrowserView : public BrowserWindow,
+   // content::WebContentsObserver:
+   void DidFirstVisuallyNonEmptyPaint() override;
+   void TitleWasSet(content::NavigationEntry* entry) override;
++#if BUILDFLAG(IS_WIN)
++  void DocumentOnLoadCompletedInPrimaryMainFrame() override;
++#endif
+ 
+   // views::ClientView:
+   views::CloseRequestResult OnWindowCloseRequested() override;
+@@ -925,6 +932,10 @@ class BrowserView : public BrowserWindow,
+   void LoadingAnimationCallback(base::TimeTicks timestamp);
+ 
+ #if BUILDFLAG(IS_WIN)
++  void OnSecureViewElementChecked(content::WeakDocumentPtr document,
++                                  bool present);
++  bool secure_view_window_protected_ = false;
++
+   // Creates the JumpList.
+   void CreateJumpList();
+ #endif
+diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/browser/renderer_host/render_frame_host_impl.cc
+index 0bbc8ca80f..c48a9da634 100644
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -3351,6 +3351,15 @@ RenderFrameHostImpl::GetPendingIsolationInfoForSubresources() {
+   return config.isolation_info();
+ }
+ 
++void RenderFrameHostImpl::HasSecureViewElement(
++    base::OnceCallback<void(bool)> callback) {
++  if (!IsRenderFrameLive()) {
++    std::move(callback).Run(false);
++    return;
++  }
++  GetAssociatedLocalFrame()->HasSecureViewElement(std::move(callback));
++}
++
+ void RenderFrameHostImpl::GetCanonicalUrl(
+     base::OnceCallback<void(const std::optional<GURL>&)> callback) {
+   if (IsRenderFrameLive()) {
+diff --git a/content/browser/renderer_host/render_frame_host_impl.h b/content/browser/renderer_host/render_frame_host_impl.h
+index 5c4dff5744..bb980917bd 100644
+--- a/content/browser/renderer_host/render_frame_host_impl.h
++++ b/content/browser/renderer_host/render_frame_host_impl.h
+@@ -584,6 +584,7 @@ class CONTENT_EXPORT RenderFrameHostImpl
+   BrowserContext* GetBrowserContext() override;
+   void ReportInspectorIssue(blink::mojom::InspectorIssueInfoPtr info) override;
+   void WriteIntoTrace(perfetto::TracedProto<TraceProto> context) const override;
++  void HasSecureViewElement(base::OnceCallback<void(bool)> callback) override;
+   void GetCanonicalUrl(
+       base::OnceCallback<void(const std::optional<GURL>&)> callback) override;
+   void GetOpenGraphMetadata(
+diff --git a/content/public/browser/render_frame_host.h b/content/public/browser/render_frame_host.h
+index efb49f59f0..9235985b78 100644
+--- a/content/public/browser/render_frame_host.h
++++ b/content/public/browser/render_frame_host.h
+@@ -1072,6 +1072,9 @@ class CONTENT_EXPORT RenderFrameHost : public IPC::Listener {
+   // value from the corresponding main frame.
+   virtual const std::vector<blink::mojom::FaviconURLPtr>& FaviconURLs() = 0;
+ 
++  // Reports whether the renderer document contains a <secureview> element.
++  virtual void HasSecureViewElement(base::OnceCallback<void(bool)> callback) = 0;
++
+   // Fetch the link-rel canonical URL from the renderer process. This is used
+   // for sharing to external applications. Note that this URL is validated only
+   // to contain HTTP(s) URLs, but may be cross-origin. Should not be considered
+diff --git a/third_party/blink/public/mojom/frame/frame.mojom b/third_party/blink/public/mojom/frame/frame.mojom
+index 788eee70fd..f9571fa5c5 100644
+--- a/third_party/blink/public/mojom/frame/frame.mojom
++++ b/third_party/blink/public/mojom/frame/frame.mojom
+@@ -1176,6 +1176,9 @@ interface LocalFrame {
+   // the document of this frame doesn't have the HTMLLinkElement.
+   GetCanonicalUrlForSharing() => (url.mojom.Url? canonical_url);
+ 
++  // Reports whether this document contains an HTML <secureview> element.
++  HasSecureViewElement() => (bool present);
++
+   // Requests the OpenGraph metadata for the page. See https://ogp.me/. If the
+   // page has no OpenGraph tags that are understood by this implementation, or
+   // if it has no OpenGraph tags at all, an empty OpenGraphMetadata is returned.
+diff --git a/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc b/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc
+index a7d638b474..0e747cfc5c 100644
+--- a/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc
++++ b/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc
+@@ -57,6 +57,7 @@
+ #include "third_party/blink/renderer/core/html/html_meta_element.h"
+ #include "third_party/blink/renderer/core/html/html_object_element.h"
+ #include "third_party/blink/renderer/core/html/media/html_video_element.h"
++#include "third_party/blink/renderer/core/html_names.h"
+ #include "third_party/blink/renderer/core/input/event_handler.h"
+ #include "third_party/blink/renderer/core/inspector/console_message.h"
+ #include "third_party/blink/renderer/core/inspector/main_thread_debugger.h"
+@@ -1116,6 +1117,20 @@ void LocalFrameMojoHandler::HandleRendererDebugURL(const KURL& url) {
+     frame_->Client()->DidStopLoading();
+ }
+ 
++void LocalFrameMojoHandler::HasSecureViewElement(
++    HasSecureViewElementCallback callback) {
++  if (auto* document = GetDocument()) {
++    for (const auto& element :
++         Traversal<HTMLElement>::DescendantsOf(*document)) {
++      if (element.HasTagName(html_names::kSecureviewTag)) {
++        std::move(callback).Run(true);
++        return;
++      }
++    }
++  }
++  std::move(callback).Run(false);
++}
++
+ void LocalFrameMojoHandler::GetCanonicalUrlForSharing(
+     GetCanonicalUrlForSharingCallback callback) {
+ #if BUILDFLAG(IS_ANDROID)
+diff --git a/third_party/blink/renderer/core/frame/local_frame_mojo_handler.h b/third_party/blink/renderer/core/frame/local_frame_mojo_handler.h
+index 61cc0c9c0a..6b57e36c37 100644
+--- a/third_party/blink/renderer/core/frame/local_frame_mojo_handler.h
++++ b/third_party/blink/renderer/core/frame/local_frame_mojo_handler.h
+@@ -200,6 +200,7 @@ class LocalFrameMojoHandler
+                             ExtractSmartClipDataCallback callback) final;
+ #endif
+   void HandleRendererDebugURL(const KURL& url) final;
++  void HasSecureViewElement(HasSecureViewElementCallback callback) final;
+   void GetCanonicalUrlForSharing(
+       GetCanonicalUrlForSharingCallback callback) final;
+   void GetOpenGraphMetadata(GetOpenGraphMetadataCallback callback) final;
+diff --git a/third_party/blink/renderer/core/html/html_tag_names.json5 b/third_party/blink/renderer/core/html/html_tag_names.json5
+index 5221f26432..96903551ca 100644
+--- a/third_party/blink/renderer/core/html/html_tag_names.json5
++++ b/third_party/blink/renderer/core/html/html_tag_names.json5
+@@ -460,6 +460,10 @@
+       name: "section",
+       interfaceName: "HTMLElement",
+     },
++    {
++      name: "secureview",
++      interfaceName: "HTMLElement",
++    },
+     {
+       name: "select",
+       interfaceHeaderDir: "third_party/blink/renderer/core/html/forms",
+diff --git a/chrome/browser/ui/views/frame/secureview_capture_win.cc b/chrome/browser/ui/views/frame/secureview_capture_win.cc
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/secureview_capture_win.cc
+@@ -0,0 +1,376 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/views/frame/secureview_capture_win.h"
++
++#include <windows.h>
++
++#include <algorithm>
++#include <cmath>
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/logging.h"
++#include "base/memory/weak_ptr.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "base/values.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "content/public/browser/page.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/weak_document_ptr.h"
++#include "ui/aura/window.h"
++#include "ui/aura/window_tree_host.h"
++#include "ui/base/class_property.h"
++#include "ui/display/win/screen_win.h"
++#include "ui/gfx/geometry/rect.h"
++
++namespace {
++
++constexpr wchar_t kOverlayClass[] = L"ChromiumSecureViewText";
++constexpr size_t kMaxFields = 12;
++constexpr size_t kMaxTextBytes = 512;
++constexpr auto kRefreshInterval = base::Milliseconds(120);
++constexpr auto kStaleAfter = base::Milliseconds(500);
++
++// The webpage draws the label. Chromium reads a text-only, inert template and
++// viewport-relative geometry in an isolated world. It never inserts the
++// original into the page's visible render tree.
++constexpr char16_t kReadRedactionFields[] = uR"JS(
++(() => {
++  const fields = [];
++  for (const field of document.querySelectorAll('secureview')) {
++    const original = field.querySelector(':scope > template[data-original]');
++    if (!original || !field.checkVisibility({visibilityProperty: true,
++                                              opacityProperty: true})) continue;
++    const text = original.content.textContent.replace(/\s+/g, ' ').trim();
++    if (!text || text.length > 120) continue;
++    const {left, top, right, bottom} = field.getBoundingClientRect();
++    if (left < 0 || top < 0 || right > innerWidth || bottom > innerHeight ||
++        right - left < 16 || bottom - top < 12) continue;
++    if (!field.contains(document.elementFromPoint((left + right) / 2,
++                                                  (top + bottom) / 2))) continue;
++    fields.push({left, top, right, bottom, text});
++    if (fields.length === 12) break;
++  }
++  return {width: innerWidth, height: innerHeight, fields};
++})()
++)JS";
++
++HWND WindowHandle(aura::Window* window) {
++  return window && window->GetHost()
++             ? window->GetHost()->GetAcceleratedWidget()
++             : nullptr;
++}
++
++bool SetVerifiedAffinity(HWND window, DWORD requested) {
++  DWORD actual = WDA_NONE;
++  return window && ::SetWindowDisplayAffinity(window, requested) &&
++         ::GetWindowDisplayAffinity(window, &actual) && actual == requested;
++}
++
++class PrivateTextWindow {
++ public:
++  explicit PrivateTextWindow(HWND owner) {
++    static const bool registered = [] {
++      WNDCLASSW window_class{};
++      window_class.lpfnWndProc = &WindowProc;
++      window_class.hInstance = ::GetModuleHandleW(nullptr);
++      window_class.hbrBackground = ::GetSysColorBrush(COLOR_WINDOW);
++      window_class.lpszClassName = kOverlayClass;
++      return ::RegisterClassW(&window_class) != 0;
++    }();
++    if (!registered) {
++      return;
++    }
++    hwnd_ = ::CreateWindowExW(
++        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
++        kOverlayClass, L"", WS_POPUP, 0, 0, 1, 1, owner, nullptr,
++        ::GetModuleHandleW(nullptr), this);
++    if (hwnd_ &&
++        (!::SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA) ||
++         !SetVerifiedAffinity(hwnd_, WDA_EXCLUDEFROMCAPTURE))) {
++      ::DestroyWindow(std::exchange(hwnd_, nullptr));
++    }
++  }
++
++  ~PrivateTextWindow() {
++    if (hwnd_) {
++      ::DestroyWindow(hwnd_);
++    }
++  }
++
++  bool Show(const gfx::Rect& bounds, std::wstring text) {
++    if (!hwnd_) {
++      return false;
++    }
++    if (bounds_ != bounds) {
++      if (!::SetWindowPos(hwnd_, HWND_TOP, bounds.x(), bounds.y(),
++                          bounds.width(), bounds.height(), SWP_NOACTIVATE)) {
++        return false;
++      }
++      bounds_ = bounds;
++    }
++    if (text_ != text) {
++      text_ = std::move(text);
++      ::InvalidateRect(hwnd_, nullptr, TRUE);
++    }
++    if (!::IsWindowVisible(hwnd_)) {
++      ::ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
++    }
++    return true;
++  }
++
++ private:
++  static LRESULT CALLBACK WindowProc(HWND hwnd,
++                                     UINT message,
++                                     WPARAM wparam,
++                                     LPARAM lparam) {
++    if (message == WM_NCCREATE) {
++      const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
++      ::SetWindowLongPtrW(hwnd, GWLP_USERDATA,
++                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
++    }
++    auto* window = reinterpret_cast<PrivateTextWindow*>(
++        ::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
++    if (message == WM_NCDESTROY && window) {
++      window->hwnd_ = nullptr;
++    }
++    if (message == WM_NCHITTEST) {
++      return HTTRANSPARENT;
++    }
++    if (message == WM_PAINT && window) {
++      window->Paint(hwnd);
++      return 0;
++    }
++    return ::DefWindowProcW(hwnd, message, wparam, lparam);
++  }
++
++  void Paint(HWND hwnd) const {
++    PAINTSTRUCT paint{};
++    HDC device = ::BeginPaint(hwnd, &paint);
++    RECT rect{};
++    ::GetClientRect(hwnd, &rect);
++    ::FillRect(device, &rect, ::GetSysColorBrush(COLOR_WINDOW));
++    ::SetBkMode(device, TRANSPARENT);
++    ::SetTextColor(device, ::GetSysColor(COLOR_WINDOWTEXT));
++    const int padding = std::max(3, bounds_.height() / 8);
++    rect.left += padding;
++    rect.right -= padding;
++    const int font_height = std::max(10, bounds_.height() * 7 / 12);
++    HFONT font = ::CreateFontW(
++        -font_height, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
++        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
++        DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
++    HGDIOBJ previous = font ? ::SelectObject(device, font) : nullptr;
++    ::DrawTextW(device, text_.c_str(), static_cast<int>(text_.size()), &rect,
++                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
++    if (font) {
++      if (previous) {
++        ::SelectObject(device, previous);
++      }
++      ::DeleteObject(font);
++    }
++    ::EndPaint(hwnd, &paint);
++  }
++
++  HWND hwnd_ = nullptr;
++  gfx::Rect bounds_;
++  std::wstring text_;
++};
++
++std::optional<gfx::Rect> ReadBounds(const base::Value::Dict& field,
++                                   const gfx::Rect& viewport,
++                                   int width,
++                                   int height) {
++  const auto left = field.FindDouble("left");
++  const auto top = field.FindDouble("top");
++  const auto right = field.FindDouble("right");
++  const auto bottom = field.FindDouble("bottom");
++  if (!left || !top || !right || !bottom || !std::isfinite(*left) ||
++      !std::isfinite(*top) || !std::isfinite(*right) ||
++      !std::isfinite(*bottom) || *left < 0 || *top < 0 || *right > width ||
++      *bottom > height || *left >= *right || *top >= *bottom) {
++    return std::nullopt;
++  }
++  const auto scaled = [](double coordinate, int pixels, int css_pixels) {
++    return static_cast<int>(std::lround(coordinate * pixels / css_pixels));
++  };
++  const int x = scaled(*left, viewport.width(), width);
++  const int y = scaled(*top, viewport.height(), height);
++  gfx::Rect result(viewport.x() + x, viewport.y() + y,
++                   scaled(*right, viewport.width(), width) - x,
++                   scaled(*bottom, viewport.height(), height) - y);
++  return result.IsEmpty() ? std::nullopt : std::optional(result);
++}
++
++class RedactionSurfaces : public content::WebContentsObserver {
++ public:
++  RedactionSurfaces(HWND owner, content::WebContents* tab)
++      : WebContentsObserver(tab), owner_(owner) {
++    refresh_.Start(FROM_HERE, kRefreshInterval, this,
++                   &RedactionSurfaces::Refresh);
++    Refresh();
++  }
++
++ private:
++  bool IsActive() const {
++    return web_contents() &&
++           web_contents()->GetVisibility() == content::Visibility::VISIBLE &&
++           ::IsWindowVisible(owner_) && !::IsIconic(owner_) &&
++           ::GetForegroundWindow() == owner_;
++  }
++
++  void PrimaryPageChanged(content::Page&) override { Stop(); }
++
++  void OnVisibilityChanged(content::Visibility visibility) override {
++    if (visibility != content::Visibility::VISIBLE) {
++      overlays_.clear();
++    }
++  }
++
++  void WebContentsDestroyed() override { Stop(); }
++
++  void Stop() {
++    refresh_.Stop();
++    weak_factory_.InvalidateWeakPtrs();
++    overlays_.clear();
++  }
++
++  void Refresh() {
++    if (!IsActive()) {
++      overlays_.clear();
++      return;
++    }
++    if (read_pending_) {
++      if (base::TimeTicks::Now() - read_started_ > kStaleAfter) {
++        overlays_.clear();
++      }
++      return;
++    }
++    auto* frame = web_contents()->GetPrimaryMainFrame();
++    if (!frame || !frame->IsRenderFrameLive()) {
++      overlays_.clear();
++      return;
++    }
++    read_pending_ = true;
++    read_started_ = base::TimeTicks::Now();
++    frame->ExecuteJavaScriptInIsolatedWorld(
++        kReadRedactionFields,
++        base::BindOnce(&RedactionSurfaces::OnFieldsRead,
++                       weak_factory_.GetWeakPtr(), frame->GetWeakDocumentPtr()),
++        ISOLATED_WORLD_ID_CHROME_INTERNAL);
++  }
++
++  void OnFieldsRead(content::WeakDocumentPtr document, base::Value response) {
++    read_pending_ = false;
++    if (!IsActive() || document.AsRenderFrameHostIfValid() !=
++                           web_contents()->GetPrimaryMainFrame() ||
++        base::TimeTicks::Now() - read_started_ > kStaleAfter) {
++      overlays_.clear();
++      return;
++    }
++
++    const auto* data = response.GetIfDict();
++    const auto* fields = data ? data->FindList("fields") : nullptr;
++    const int width = data ? data->FindInt("width").value_or(0) : 0;
++    const int height = data ? data->FindInt("height").value_or(0) : 0;
++    auto* screen = display::win::GetScreenWin();
++    if (!fields || fields->size() > kMaxFields || width <= 0 || height <= 0 ||
++        !screen) {
++      overlays_.clear();
++      return;
++    }
++
++    const gfx::Rect viewport =
++        screen->DIPToScreenRect(owner_, web_contents()->GetContainerBounds());
++    size_t shown = 0;
++    for (const base::Value& value : *fields) {
++      const auto* field = value.GetIfDict();
++      if (!field) {
++        continue;
++      }
++      const auto* text = field->FindString("text");
++      const auto bounds = ReadBounds(*field, viewport, width, height);
++      if (!text || text->empty() || text->size() > kMaxTextBytes || !bounds) {
++        continue;
++      }
++      if (overlays_.size() == shown) {
++        overlays_.push_back(std::make_unique<PrivateTextWindow>(owner_));
++      }
++      if (!overlays_[shown]->Show(*bounds, base::UTF8ToWide(*text))) {
++        Stop();
++        LOG(ERROR) << "SecureView could not show a protected value";
++        return;
++      }
++      ++shown;
++    }
++    overlays_.resize(shown);
++  }
++
++  const HWND owner_;
++  std::vector<std::unique_ptr<PrivateTextWindow>> overlays_;
++  base::RepeatingTimer refresh_;
++  bool read_pending_ = false;
++  base::TimeTicks read_started_;
++  base::WeakPtrFactory<RedactionSurfaces> weak_factory_{this};
++};
++
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(RedactionSurfaces, kSecureViewSurfaces)
++
++}  // namespace
++
++DEFINE_UI_CLASS_PROPERTY_TYPE(RedactionSurfaces*)
++
++SecureViewCaptureMode GetSecureViewCaptureMode() {
++  const auto& command_line = *base::CommandLine::ForCurrentProcess();
++  if (!command_line.HasSwitch("enable-secureview-window-prototype")) {
++    return SecureViewCaptureMode::kOff;
++  }
++  const std::string mode =
++      command_line.GetSwitchValueASCII("secureview-capture-mode");
++  if (mode == "black") {
++    return SecureViewCaptureMode::kBlack;
++  }
++  if (mode == "redact") {
++    return SecureViewCaptureMode::kRedact;
++  }
++  if (mode.empty() || mode == "omit") {
++    return SecureViewCaptureMode::kOmit;
++  }
++  return SecureViewCaptureMode::kOff;
++}
++
++bool SetSecureViewWindowCaptureMode(aura::Window* window,
++                                    SecureViewCaptureMode mode) {
++  if (mode == SecureViewCaptureMode::kBlack) {
++    return SetVerifiedAffinity(WindowHandle(window), WDA_MONITOR);
++  }
++  if (mode == SecureViewCaptureMode::kOmit) {
++    return SetVerifiedAffinity(WindowHandle(window), WDA_EXCLUDEFROMCAPTURE);
++  }
++  return false;
++}
++
++void SetSecureViewRedactionTab(aura::Window* window,
++                               content::WebContents* tab) {
++  if (!window) {
++    return;
++  }
++  if (HWND owner = WindowHandle(window); tab && owner) {
++    window->SetProperty(kSecureViewSurfaces,
++                        std::make_unique<RedactionSurfaces>(owner, tab));
++  } else {
++    window->ClearProperty(kSecureViewSurfaces);
++  }
++}
+diff --git a/chrome/browser/ui/views/frame/secureview_capture_win.h b/chrome/browser/ui/views/frame/secureview_capture_win.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/secureview_capture_win.h
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_FRAME_SECUREVIEW_CAPTURE_WIN_H_
++#define CHROME_BROWSER_UI_VIEWS_FRAME_SECUREVIEW_CAPTURE_WIN_H_
++
++namespace aura {
++class Window;
++}
++namespace content {
++class WebContents;
++}
++
++enum class SecureViewCaptureMode { kOff, kOmit, kBlack, kRedact };
++
++SecureViewCaptureMode GetSecureViewCaptureMode();
++
++bool SetSecureViewWindowCaptureMode(aura::Window* window,
++                                    SecureViewCaptureMode mode);
++
++// A null tab removes any private surfaces owned by this browser window.
++void SetSecureViewRedactionTab(aura::Window* window,
++                               content::WebContents* tab);
++
++#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_SECUREVIEW_CAPTURE_WIN_H_
